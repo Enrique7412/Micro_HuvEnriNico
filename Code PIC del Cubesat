@@ -1,0 +1,712 @@
+/*
+ * CUBESAT - COMPUTADOR DE A BORDO
+ * PIC16F887 | MPLAB X + XC8 v2.x | Oscilador interno 8 MHz | VDD = 3,3 V
+ *
+ * PINES
+ *   RC3 (18) SCL, RC4 (23) SDA  -> BME280/BMP280 0x76, MPU6050 0x68
+ *   RC6 (25) TX -> GPIO16 (RX2) ESP32 de vuelo
+ *   RC7 (26) RX <- GPIO17 (TX2) ESP32 de vuelo
+ *   RC0 (15) baliza (transistor)
+ *   RB0 (33) LED panel 1 | RB1 (34) LED panel 2 | RB2 (35) LED antena
+ *   RA0 (2)  AN0 salida analogica del HW-495 (Hall, un solo eje)
+ *   RA1 (3)  AN1 divisor de bateria: Bat(+) -R1 4,7k- nodo -R2 10k- GND, nodo -> RA1
+ *   RD2 (21) E | RD3 (22) RS | RD4..RD7 (27..30) D4..D7  (LCD 16x2, 4 bits)
+ *   RA6/RA7 (14/13): libres (ya no lleva cristal)
+ *
+ * PROTOCOLO UART (19200 8N1), trama:
+ *   [0x7E][TIPO][LEN][PAYLOAD...][CRC8 de TIPO+LEN+PAYLOAD]
+ *   TIPO 0x01 PIC->ESP32 telemetria (struct TlmPic, 39 bytes)
+ *   TIPO 0x02 PIC->ESP32 confirmacion (6 bytes: 0x5A,cod,seq_l,seq_h,res,crc)
+ *   TIPO 0x03 ESP32->PIC comando      (5 bytes: 0xA5,cod,seq_l,seq_h,crc)
+ *   CRC8 polinomio 0x07, inicial 0 (igual que en las ESP32).
+ */
+
+#include <xc.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+#pragma config FOSC = INTRC_NOCLKOUT
+#pragma config WDTE = OFF
+#pragma config PWRTE = ON
+#pragma config MCLRE = ON
+#pragma config CP = OFF
+#pragma config CPD = OFF
+#pragma config BOREN = ON
+#pragma config IESO = OFF
+#pragma config FCMEN = OFF
+#pragma config LVP = OFF
+#pragma config BOR4V = BOR21V
+#pragma config WRT = OFF
+
+#define _XTAL_FREQ 8000000UL
+
+// ---------- Configuracion ----------
+#define USAR_LCD        1       // 0 = quitar LCD del PIC (ahorra memoria flash)
+#define PERIODO_MS      250     // 4 Hz
+#define BALIZA_MS       3000
+#define VBAT_BAJA_MV    3400
+
+#define BME_ADDR        0x76
+#define MPU_ADDR        0x68
+
+// ---------- Protocolo ----------
+#define SYNC            0x7E
+#define T_TLM           0x01
+#define T_ACK           0x02
+#define T_CMD           0x03
+#define CLAVE_CMD       0xA5
+#define CLAVE_ACK       0x5A
+#define MAXP            8
+
+#define VAL_BMP280      (1u << 0)
+#define VAL_MPU6050     (1u << 1)
+#define VAL_BAT         (1u << 2)
+#define VAL_INA219      VAL_BAT   // nombre antiguo (mismo bit)
+
+// Divisor: R1 = 4,7k, R2 = 10k -> Vadc = Vbat * 0,68
+// vbat_mV = adc * 3300/1023 / 0,68 = adc * 4,7419  (ajustar con multimetro)
+#define VBAT_K_X10000   47419UL
+#define VAL_HW495       (1u << 3)
+#define VAL_HUM         (1u << 4)
+
+#define EST_BAT_BAJA    (1u << 3)
+
+#define RES_EJECUTADO   0
+#define RES_CRC         1
+#define RES_DESCONOC    2
+#define RES_DUPLICADO   3
+
+typedef struct {
+    uint32_t contador;
+    uint32_t tiempo_ms;
+    uint32_t presion_Pa;
+    int32_t  altitud_dm;        // 0,1 m
+    int16_t  temp_dC;           // 0,1 C
+    uint16_t hum_dpct;          // 0,1 %
+    uint16_t vbat_mV;
+    int16_t  gyro_dps10[3];     // 0,1 grados/s
+    int16_t  acel_mms2[3];      // 0,001 m/s2
+    uint16_t hall_raw;          // ADC 10 bits
+    uint16_t validez;
+    uint8_t  estado;
+} TlmPic;                       // 39 bytes
+
+// ---------- Variables globales ----------
+static volatile uint32_t ms = 0;
+#define RXN 32
+static volatile uint8_t rxbuf[RXN];
+static volatile uint8_t rx_head = 0, rx_tail = 0;
+
+static TlmPic tlm;
+static uint32_t contador = 0;
+static uint8_t estado_mec = 0;
+static uint16_t ultima_seq = 0;
+static bool hay_ultima_seq = false;
+
+static bool bme_ok = false, bme_es280 = false, mpu_ok = false;
+static uint32_t P0 = 0;
+static bool P0_ok = false;
+static uint8_t bme_lecturas = 0;
+
+// ---------- Interrupciones ----------
+void __interrupt() isr(void)
+{
+    if (PIR1bits.RCIF) {
+        if (RCSTAbits.OERR) { RCSTAbits.CREN = 0; RCSTAbits.CREN = 1; }
+        uint8_t c = RCREG;
+        uint8_t sig = (uint8_t)((rx_head + 1) & (RXN - 1));
+        if (sig != rx_tail) { rxbuf[rx_head] = c; rx_head = sig; }
+    }
+    if (PIR1bits.TMR2IF) {
+        PIR1bits.TMR2IF = 0;
+        ms++;
+    }
+}
+
+static uint32_t millis(void)
+{
+    uint32_t v;
+    INTCONbits.GIE = 0;
+    v = ms;
+    INTCONbits.GIE = 1;
+    return v;
+}
+
+// ---------- CRC8 ----------
+static uint8_t crc8(const uint8_t *d, uint8_t n)
+{
+    uint8_t c = 0;
+    while (n--) {
+        c ^= *d++;
+        for (uint8_t i = 0; i < 8; i++)
+            c = (c & 0x80) ? (uint8_t)((c << 1) ^ 0x07) : (uint8_t)(c << 1);
+    }
+    return c;
+}
+
+// ---------- UART ----------
+static void uart_putc(uint8_t c)
+{
+    while (!PIR1bits.TXIF);
+    TXREG = c;
+}
+
+static void enviar_trama(uint8_t tipo, const uint8_t *p, uint8_t len)
+{
+    uint8_t crc = 0, i;
+    uint8_t cab[2];
+    cab[0] = tipo; cab[1] = len;
+
+    // CRC acumulado byte a byte (TIPO, LEN, PAYLOAD)
+    uint8_t tmp;
+    uart_putc(SYNC);
+    uart_putc(tipo);
+    uart_putc(len);
+    for (i = 0; i < len; i++) uart_putc(p[i]);
+
+    // CRC sobre TIPO+LEN+PAYLOAD
+    crc = crc8(cab, 2);
+    // continuar el CRC con el payload (se recalcula byte a byte)
+    for (i = 0; i < len; i++) {
+        tmp = p[i];
+        crc ^= tmp;
+        for (uint8_t k = 0; k < 8; k++)
+            crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
+    }
+    uart_putc(crc);
+}
+
+// ---------- I2C maestro (100 kHz) ----------
+static bool i2c_fallo = false;
+
+static void i2c_esperar(void)
+{
+    uint16_t t = 0;
+    while (!PIR1bits.SSPIF) {
+        if (++t > 10000) { i2c_fallo = true; break; }
+    }
+    PIR1bits.SSPIF = 0;
+}
+
+static void i2c_reset(void)
+{
+    SSPCONbits.SSPEN = 0;
+    SSPCONbits.SSPEN = 1;
+    PIR1bits.SSPIF = 0;
+    i2c_fallo = false;
+}
+
+static void i2c_start(void)   { PIR1bits.SSPIF = 0; SSPCON2bits.SEN = 1;  i2c_esperar(); }
+static void i2c_restart(void) { PIR1bits.SSPIF = 0; SSPCON2bits.RSEN = 1; i2c_esperar(); }
+static void i2c_stop(void)    { PIR1bits.SSPIF = 0; SSPCON2bits.PEN = 1;  i2c_esperar(); }
+
+static bool i2c_write(uint8_t d)
+{
+    PIR1bits.SSPIF = 0;
+    SSPBUF = d;
+    i2c_esperar();
+    return (!SSPCON2bits.ACKSTAT) && !i2c_fallo;
+}
+
+static uint8_t i2c_read(bool nack)
+{
+    uint8_t d;
+    PIR1bits.SSPIF = 0;
+    SSPCON2bits.RCEN = 1;
+    i2c_esperar();
+    d = SSPBUF;
+    SSPCON2bits.ACKDT = nack ? 1 : 0;
+    PIR1bits.SSPIF = 0;
+    SSPCON2bits.ACKEN = 1;
+    i2c_esperar();
+    return d;
+}
+
+static bool i2c_leer(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t n)
+{
+    bool ok;
+    i2c_fallo = false;
+    i2c_start();
+    ok = i2c_write((uint8_t)(addr << 1));
+    if (ok) ok = i2c_write(reg);
+    if (ok) { i2c_restart(); ok = i2c_write((uint8_t)((addr << 1) | 1)); }
+    if (ok) {
+        for (uint8_t i = 0; i < n; i++) buf[i] = i2c_read(i == (uint8_t)(n - 1));
+    }
+    i2c_stop();
+    if (!ok || i2c_fallo) { i2c_reset(); return false; }
+    return true;
+}
+
+static bool i2c_escribir(uint8_t addr, uint8_t reg, uint8_t val)
+{
+    bool ok;
+    i2c_fallo = false;
+    i2c_start();
+    ok = i2c_write((uint8_t)(addr << 1));
+    if (ok) ok = i2c_write(reg);
+    if (ok) ok = i2c_write(val);
+    i2c_stop();
+    if (!ok || i2c_fallo) { i2c_reset(); return false; }
+    return true;
+}
+
+// ---------- BME280 / BMP280 ----------
+static uint16_t dig_T1, dig_P1;
+static int16_t  dig_T2, dig_T3, dig_P2, dig_P3, dig_P4, dig_P5, dig_P6, dig_P7, dig_P8, dig_P9;
+static uint8_t  dig_H1, dig_H3;
+static int16_t  dig_H2, dig_H4, dig_H5;
+static int8_t   dig_H6;
+static int32_t  t_fine;
+
+static uint16_t u16le(const uint8_t *b) { return (uint16_t)(b[0] | ((uint16_t)b[1] << 8)); }
+static int16_t  s16le(const uint8_t *b) { return (int16_t)u16le(b); }
+
+static bool bme_init(void)
+{
+    uint8_t id, c[24], h[7];
+
+    if (!i2c_leer(BME_ADDR, 0xD0, &id, 1)) return false;
+    if (id != 0x60 && id != 0x58) return false;
+    bme_es280 = (id == 0x60);
+
+    if (!i2c_leer(BME_ADDR, 0x88, c, 24)) return false;
+    dig_T1 = u16le(c + 0);  dig_T2 = s16le(c + 2);  dig_T3 = s16le(c + 4);
+    dig_P1 = u16le(c + 6);  dig_P2 = s16le(c + 8);  dig_P3 = s16le(c + 10);
+    dig_P4 = s16le(c + 12); dig_P5 = s16le(c + 14); dig_P6 = s16le(c + 16);
+    dig_P7 = s16le(c + 18); dig_P8 = s16le(c + 20); dig_P9 = s16le(c + 22);
+
+    if (bme_es280) {
+        if (!i2c_leer(BME_ADDR, 0xA1, &dig_H1, 1)) return false;
+        if (!i2c_leer(BME_ADDR, 0xE1, h, 7)) return false;
+        dig_H2 = s16le(h + 0);
+        dig_H3 = h[2];
+        dig_H4 = (int16_t)(((int16_t)(int8_t)h[3] << 4) | (h[4] & 0x0F));
+        dig_H5 = (int16_t)(((int16_t)(int8_t)h[5] << 4) | (h[4] >> 4));
+        dig_H6 = (int8_t)h[6];
+        i2c_escribir(BME_ADDR, 0xF2, 0x01);     // humedad x1
+    }
+    i2c_escribir(BME_ADDR, 0xF5, 0x08);         // filtro IIR coef. 4
+    return i2c_escribir(BME_ADDR, 0xF4, 0x57);  // T x2, P x16, modo normal
+}
+
+static int32_t comp_T(int32_t adc_T)
+{
+    int32_t v1, v2;
+    v1 = ((((adc_T >> 3) - ((int32_t)dig_T1 << 1))) * (int32_t)dig_T2) >> 11;
+    v2 = (((((adc_T >> 4) - (int32_t)dig_T1) * ((adc_T >> 4) - (int32_t)dig_T1)) >> 12)
+          * (int32_t)dig_T3) >> 14;
+    t_fine = v1 + v2;
+    return (t_fine * 5 + 128) >> 8;             // 0,01 C
+}
+
+static uint32_t comp_P(int32_t adc_P)
+{
+    int32_t v1, v2;
+    uint32_t p;
+    v1 = (t_fine >> 1) - 64000L;
+    v2 = (((v1 >> 2) * (v1 >> 2)) >> 11) * (int32_t)dig_P6;
+    v2 = v2 + ((v1 * (int32_t)dig_P5) << 1);
+    v2 = (v2 >> 2) + ((int32_t)dig_P4 << 16);
+    v1 = (((int32_t)dig_P3 * (((v1 >> 2) * (v1 >> 2)) >> 13)) >> 3)
+         + (((int32_t)dig_P2 * v1) >> 1);
+    v1 = v1 >> 18;
+    v1 = ((32768L + v1) * (int32_t)dig_P1) >> 15;
+    if (v1 == 0) return 0;
+    p = ((uint32_t)(1048576L - adc_P) - (uint32_t)(v2 >> 12)) * 3125UL;
+    if (p < 0x80000000UL) p = (p << 1) / (uint32_t)v1;
+    else                  p = (p / (uint32_t)v1) * 2;
+    v1 = ((int32_t)dig_P9 * (int32_t)(((p >> 3) * (p >> 3)) >> 13)) >> 12;
+    v2 = ((int32_t)(p >> 2) * (int32_t)dig_P8) >> 13;
+    p = (uint32_t)((int32_t)p + ((v1 + v2 + (int32_t)dig_P7) >> 4));
+    return p;                                   // Pa
+}
+
+static uint32_t comp_H(int32_t adc_H)
+{
+    int32_t v;
+    v = t_fine - 76800L;
+    v = (((((adc_H << 14) - ((int32_t)dig_H4 << 20) - ((int32_t)dig_H5 * v)) + 16384L) >> 15)
+         * (((((((v * (int32_t)dig_H6) >> 10)
+         * (((v * (int32_t)dig_H3) >> 11) + 32768L)) >> 10) + 2097152L)
+         * (int32_t)dig_H2 + 8192L) >> 14));
+    v = v - (((((v >> 15) * (v >> 15)) >> 7) * (int32_t)dig_H1) >> 4);
+    if (v < 0) v = 0;
+    if (v > 419430400L) v = 419430400L;
+    return (uint32_t)(v >> 12);                 // %HR en Q22.10
+}
+
+static bool leer_bme(void)
+{
+    uint8_t b[8];
+    uint8_t n = bme_es280 ? 8 : 6;
+    if (!i2c_leer(BME_ADDR, 0xF7, b, n)) return false;
+
+    int32_t adc_P = ((int32_t)b[0] << 12) | ((int32_t)b[1] << 4) | (b[2] >> 4);
+    int32_t adc_T = ((int32_t)b[3] << 12) | ((int32_t)b[4] << 4) | (b[5] >> 4);
+
+    int32_t T = comp_T(adc_T);
+    uint32_t P = comp_P(adc_P);
+    if (P == 0) return false;
+
+    tlm.temp_dC = (int16_t)((T + (T >= 0 ? 5 : -5)) / 10);
+    tlm.presion_Pa = P;
+
+    if (bme_lecturas < 255) bme_lecturas++;
+    if (!P0_ok && bme_lecturas >= 4) { P0 = P; P0_ok = true; }   // referencia 0 m
+
+    if (P0_ok)
+        tlm.altitud_dm = (((int32_t)P0 - (int32_t)P) * 84360L) / (int32_t)P0;
+    else
+        tlm.altitud_dm = 0;
+
+    tlm.validez |= VAL_BMP280;
+
+    if (bme_es280) {
+        int32_t adc_H = ((int32_t)b[6] << 8) | b[7];
+        uint32_t H = comp_H(adc_H);
+        tlm.hum_dpct = (uint16_t)((H * 10UL) >> 10);
+        tlm.validez |= VAL_HUM;
+    }
+    return true;
+}
+
+// ---------- MPU6050 ----------
+static bool mpu_init(void)
+{
+    uint8_t who;
+    if (!i2c_leer(MPU_ADDR, 0x75, &who, 1)) return false;
+    if (!i2c_escribir(MPU_ADDR, 0x6B, 0x01)) return false;  // despertar, reloj PLL
+    i2c_escribir(MPU_ADDR, 0x1A, 0x03);                      // filtro pasa-bajos
+    i2c_escribir(MPU_ADDR, 0x1B, 0x00);                      // giro +-250 dps
+    i2c_escribir(MPU_ADDR, 0x1C, 0x00);                      // acel +-2 g
+    return true;
+}
+
+static bool leer_mpu(void)
+{
+    uint8_t b[14];
+    if (!i2c_leer(MPU_ADDR, 0x3B, b, 14)) return false;
+    for (uint8_t i = 0; i < 3; i++) {
+        int16_t a = (int16_t)(((uint16_t)b[2 * i] << 8) | b[2 * i + 1]);
+        int16_t g = (int16_t)(((uint16_t)b[8 + 2 * i] << 8) | b[9 + 2 * i]);
+        tlm.acel_mms2[i]   = (int16_t)(((int32_t)a * 9807L) >> 14);   // 16384 LSB/g
+        tlm.gyro_dps10[i]  = (int16_t)(((int32_t)g * 10L) / 131L);    // 131 LSB/(dps)
+    }
+    tlm.validez |= VAL_MPU6050;
+    return true;
+}
+
+// ---------- ADC: bateria (AN1) y Hall HW-495 (AN0) ----------
+static uint16_t leer_adc(uint8_t canal)
+{
+    uint16_t suma = 0;
+    ADCON0 = (uint8_t)(0x81 | (canal << 2));
+    __delay_us(50);                         // adquisicion al cambiar de canal
+    for (uint8_t i = 0; i < 8; i++) {
+        __delay_us(20);
+        ADCON0bits.GO = 1;
+        while (ADCON0bits.GO);
+        suma += (uint16_t)(((uint16_t)ADRESH << 8) | ADRESL);
+    }
+    return (uint16_t)(suma >> 3);           // promedio de 8 muestras
+}
+
+static void leer_bateria(void)
+{
+    uint16_t adc = leer_adc(1);
+    tlm.vbat_mV = (uint16_t)(((uint32_t)adc * VBAT_K_X10000) / 10000UL);
+    tlm.validez |= VAL_BAT;
+}
+
+static void leer_hall(void)
+{
+    tlm.hall_raw = leer_adc(0);
+    tlm.validez |= VAL_HW495;
+}
+
+// ---------- LCD 16x2 (4 bits) ----------
+#if USAR_LCD
+#define LCD_RS PORTDbits.RD3
+#define LCD_E  PORTDbits.RD2
+static uint8_t lcd_col = 0;
+
+static void lcd_nibble(uint8_t n)
+{
+    PORTD = (uint8_t)((PORTD & 0x0F) | (uint8_t)(n << 4));
+    LCD_E = 1; __delay_us(2); LCD_E = 0; __delay_us(50);
+}
+static void lcd_byte(uint8_t b, uint8_t rs)
+{
+    LCD_RS = rs;
+    lcd_nibble(b >> 4);
+    lcd_nibble(b & 0x0F);
+}
+static void lcd_init(void)
+{
+    __delay_ms(50);
+    LCD_RS = 0;
+    lcd_nibble(0x03); __delay_ms(5);
+    lcd_nibble(0x03); __delay_us(150);
+    lcd_nibble(0x03);
+    lcd_nibble(0x02);
+    lcd_byte(0x28, 0);
+    lcd_byte(0x0C, 0);
+    lcd_byte(0x06, 0);
+    lcd_byte(0x01, 0); __delay_ms(2);
+}
+static void lcd_goto(uint8_t fila) { lcd_byte(fila ? 0xC0 : 0x80, 0); lcd_col = 0; }
+static void lcd_putc(char c)       { lcd_byte((uint8_t)c, 1); lcd_col++; }
+static void lcd_puts(const char *s){ while (*s) lcd_putc(*s++); }
+static void lcd_pad(void)          { while (lcd_col < 16) lcd_putc(' '); }
+
+static void lcd_fixed(int32_t v, uint8_t dec)
+{
+    char tmp[14];
+    uint8_t n = 0, dig = 0;
+    uint32_t a;
+    if (v < 0) { lcd_putc('-'); a = (uint32_t)(-v); } else a = (uint32_t)v;
+    do {
+        tmp[n++] = (char)('0' + (a % 10));
+        a /= 10;
+        dig++;
+        if (dec && dig == dec) tmp[n++] = '.';
+    } while (a > 0 || dig <= dec);
+    while (n) lcd_putc(tmp[--n]);
+}
+
+static void lcd_actualizar(void)
+{
+    static uint8_t pag = 0;
+    static uint32_t tpag = 0;
+    uint32_t t = millis();
+
+    if (t - tpag >= 2000) { tpag = t; pag = (uint8_t)((pag + 1) % 3); }
+
+    lcd_goto(0);
+    if (pag == 0) {
+        if (tlm.validez & VAL_BMP280) {
+            lcd_puts("T:"); lcd_fixed(tlm.temp_dC, 1); lcd_puts("C");
+            if (tlm.validez & VAL_HUM) { lcd_puts(" H:"); lcd_fixed(tlm.hum_dpct, 1); lcd_puts("%"); }
+        } else lcd_puts("BME280 sin datos");
+        lcd_pad();
+        lcd_goto(1);
+        if (tlm.validez & VAL_BMP280) { lcd_puts("P:"); lcd_fixed((int32_t)tlm.presion_Pa, 0); lcd_puts(" Pa"); }
+        lcd_pad();
+    } else if (pag == 1) {
+        if (tlm.validez & VAL_BMP280) { lcd_puts("Alt:"); lcd_fixed(tlm.altitud_dm, 1); lcd_puts(" m"); }
+        else lcd_puts("Alt: sin datos");
+        lcd_pad();
+        lcd_goto(1);
+        if (tlm.validez & VAL_INA219) {
+            lcd_puts("Bat:"); lcd_fixed(tlm.vbat_mV / 10, 2); lcd_puts(" V");
+            if (tlm.estado & EST_BAT_BAJA) lcd_puts(" !");
+        } else lcd_puts("Bat: sin datos");
+        lcd_pad();
+    } else {
+        lcd_puts("Hall ADC:"); lcd_fixed(tlm.hall_raw, 0);
+        lcd_pad();
+        lcd_goto(1);
+        lcd_puts("MEC:");
+        lcd_putc((estado_mec & 1) ? '1' : '0');
+        lcd_putc((estado_mec & 2) ? '1' : '0');
+        lcd_putc((estado_mec & 4) ? '1' : '0');
+        lcd_puts(" #"); lcd_fixed((int32_t)contador, 0);
+        lcd_pad();
+    }
+}
+#endif
+
+// ---------- Comandos ----------
+static void actualizar_leds(void)
+{
+    PORTB = (uint8_t)((PORTB & 0xF8) | (estado_mec & 0x07));   // RB0, RB1, RB2
+}
+
+static void procesar_comando(const uint8_t *p)
+{
+    // p = clave, codigo, seq_l, seq_h, crc
+    uint8_t cod = p[1];
+    uint16_t seq = (uint16_t)(p[2] | ((uint16_t)p[3] << 8));
+    uint8_t res;
+
+    if (p[0] != CLAVE_CMD) return;
+
+    if (crc8(p, 4) != p[4]) {
+        res = RES_CRC;
+    } else if (cod < 1 || cod > 4) {
+        res = RES_DESCONOC;
+    } else if (hay_ultima_seq && seq == ultima_seq) {
+        res = RES_DUPLICADO;
+    } else {
+        switch (cod) {
+            case 1: estado_mec |= 0x01; break;
+            case 2: estado_mec |= 0x02; break;
+            case 3: estado_mec |= 0x04; break;
+            case 4: estado_mec |= 0x07; break;
+        }
+        actualizar_leds();
+        ultima_seq = seq;
+        hay_ultima_seq = true;
+        res = RES_EJECUTADO;
+    }
+
+    uint8_t ack[6];
+    ack[0] = CLAVE_ACK;
+    ack[1] = cod;
+    ack[2] = p[2];
+    ack[3] = p[3];
+    ack[4] = res;
+    ack[5] = crc8(ack, 5);
+    enviar_trama(T_ACK, ack, 6);
+}
+
+// ---------- Parser de tramas recibidas ----------
+static void rx_procesar(void)
+{
+    static uint8_t est = 0, idx = 0;
+    static uint8_t pbuf[2 + MAXP];
+
+    while (rx_tail != rx_head) {
+        uint8_t c = rxbuf[rx_tail];
+        rx_tail = (uint8_t)((rx_tail + 1) & (RXN - 1));
+
+        switch (est) {
+            case 0: if (c == SYNC) est = 1; break;
+            case 1: pbuf[0] = c; est = 2; break;
+            case 2:
+                pbuf[1] = c;
+                if (c == 0 || c > MAXP) est = 0;
+                else { idx = 0; est = 3; }
+                break;
+            case 3:
+                pbuf[2 + idx] = c;
+                idx++;
+                if (idx >= pbuf[1]) est = 4;
+                break;
+            case 4:
+                if (crc8(pbuf, (uint8_t)(2 + pbuf[1])) == c) {
+                    if (pbuf[0] == T_CMD && pbuf[1] == 5)
+                        procesar_comando(&pbuf[2]);
+                }
+                est = 0;
+                break;
+        }
+    }
+}
+
+// ---------- Ciclo de medicion y envio ----------
+static void ciclo(void)
+{
+    static uint8_t reint = 0;
+
+    // Reintentar sensores que no respondieron (cada ~5 s)
+    if (++reint >= 20) {
+        reint = 0;
+        if (!bme_ok) bme_ok = bme_init();
+        if (!mpu_ok) mpu_ok = mpu_init();
+    }
+
+    tlm.validez = 0;
+    tlm.presion_Pa = 0; tlm.altitud_dm = 0; tlm.temp_dC = 0; tlm.hum_dpct = 0;
+    tlm.vbat_mV = 0;
+    for (uint8_t i = 0; i < 3; i++) { tlm.gyro_dps10[i] = 0; tlm.acel_mms2[i] = 0; }
+
+    if (bme_ok && !leer_bme()) bme_ok = false;
+    if (mpu_ok && !leer_mpu()) mpu_ok = false;
+    leer_bateria();
+    leer_hall();
+
+    tlm.contador = contador++;
+    tlm.tiempo_ms = millis();
+
+    tlm.estado = (uint8_t)(estado_mec & 0x07);
+    if ((tlm.validez & VAL_INA219) && tlm.vbat_mV < VBAT_BAJA_MV)
+        tlm.estado |= EST_BAT_BAJA;
+
+    enviar_trama(T_TLM, (const uint8_t *)&tlm, (uint8_t)sizeof(TlmPic));
+}
+
+// ---------- Inicializacion ----------
+static void hardware_init(void)
+{
+    // Oscilador interno 8 MHz
+    OSCCON = 0x71;
+    while (!OSCCONbits.HTS);
+
+    // Pines
+    ANSEL  = 0x03;          // AN0 (Hall) y AN1 (bateria) analogicos
+    ANSELH = 0x00;
+    TRISA  = 0x03;          // RA0 (Hall) y RA1 (bateria) entradas
+    TRISB  = 0xF8;          // RB0..RB2 salidas (LED)
+    TRISC  = 0xD8;          // RC0 salida (baliza); RC3,RC4 I2C; RC6,RC7 UART
+    TRISD  = 0x00;          // LCD
+    PORTB  = 0x00;
+    PORTD  = 0x00;
+    PORTCbits.RC0 = 1;      // baliza encendida desde el arranque
+
+    // Timer2: interrupcion cada 1 ms (8 MHz -> Fcy 2 MHz, presc 16, PR2 = 124)
+    PR2 = 124;
+    T2CON = 0x06;
+    PIE1bits.TMR2IE = 1;
+
+    // UART 19200 8N1 (BRGH=1, SPBRG=25)
+    TXSTA = 0x24;           // TXEN=1, BRGH=1
+    RCSTA = 0x90;           // SPEN=1, CREN=1
+    BAUDCTL = 0x00;
+    SPBRG = 25;
+    PIE1bits.RCIE = 1;
+
+    // I2C 100 kHz
+    SSPCON = 0x28;
+    SSPCON2 = 0x00;
+    SSPSTAT = 0x80;
+    SSPADD = 19;
+    PIR1bits.SSPIF = 0;
+
+    // ADC: Fosc/32, AN0, justificado a la derecha, Vref = VDD
+    ADCON1 = 0x80;
+    ADCON0 = 0x81;
+
+    INTCONbits.PEIE = 1;
+    INTCONbits.GIE = 1;
+}
+
+void main(void)
+{
+    hardware_init();
+
+#if USAR_LCD
+    lcd_init();
+    lcd_goto(0); lcd_puts("CUBESAT PIC");  lcd_pad();
+    lcd_goto(1); lcd_puts("Iniciando...");  lcd_pad();
+#endif
+
+    bme_ok = bme_init();
+    mpu_ok = mpu_init();
+
+    uint32_t t_next = millis() + PERIODO_MS;
+    uint32_t t_lcd = 0;
+    bool baliza = true;
+
+    while (1) {
+        rx_procesar();
+
+        if (baliza && millis() >= BALIZA_MS) {
+            PORTCbits.RC0 = 0;
+            baliza = false;
+        }
+
+        if ((int32_t)(millis() - t_next) >= 0) {
+            t_next += PERIODO_MS;
+            ciclo();
+        }
+
+#if USAR_LCD
+        if (millis() - t_lcd >= 500) {
+            t_lcd = millis();
+            lcd_actualizar();
+        }
+#endif
+    }
+}
